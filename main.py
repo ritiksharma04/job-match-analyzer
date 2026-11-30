@@ -15,7 +15,7 @@ from rag import chunk_text, extract_pdf_text, retrieve_chunks
 load_dotenv()
 
 DB_PATH = os.getenv("DB_PATH", "app.db")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 
 class AnalysisResult(BaseModel):
@@ -39,6 +39,18 @@ class AskResponse(BaseModel):
     answer: str
     grounded: bool
     sources_used: int
+
+
+class EvaluateAnswerRequest(BaseModel):
+    question: str = Field(min_length=1)
+    user_answer: str = Field(min_length=1)
+    analysis_id: int | None = None
+
+
+class EvaluateAnswerResponse(BaseModel):
+    accuracy_score: int = Field(ge=0, le=100)
+    feedback: str
+    ideal_answer: str
 
 
 class HistoryItem(BaseModel):
@@ -132,6 +144,39 @@ def answer_with_llm(question: str, chunks: list[str]) -> str:
         raise HTTPException(status_code=502, detail=f"LLM Q&A failed: {exc}") from exc
 
 
+def evaluate_answer_with_llm(
+    question: str,
+    user_answer: str,
+    resume_text: str,
+    job_description: str,
+) -> EvaluateAnswerResponse:
+    """Score the user's interview answer and provide an ideal example answer."""
+    client = _get_genai_client()
+    prompt = (
+        "You are a technical interviewer evaluating a candidate's answer.\n"
+        "Score accuracy_score (0-100) based on technical correctness, relevance to the "
+        "job description, and alignment with the candidate's resume. Give concise, actionable "
+        "feedback, and write a strong ideal_answer showing how a perfect answer sounds.\n\n"
+        f"RESUME:\n{resume_text}\n\n"
+        f"JOB DESCRIPTION:\n{job_description}\n\n"
+        f"INTERVIEW QUESTION:\n{question}\n\n"
+        f"CANDIDATE ANSWER:\n{user_answer}"
+    )
+    try:
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=EvaluateAnswerResponse,
+                temperature=0.2,
+            ),
+        )
+        return EvaluateAnswerResponse.model_validate_json(response.text)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"LLM evaluation failed: {exc}") from exc
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -206,6 +251,30 @@ def ask(req: AskRequest) -> AskResponse:
     answer = answer_with_llm(question, chunks)
     grounded = "not available in the uploaded resume" not in answer.lower()
     return AskResponse(answer=answer, grounded=grounded, sources_used=len(chunks))
+
+
+@app.post("/api/evaluate-answer", response_model=EvaluateAnswerResponse)
+def evaluate_answer(req: EvaluateAnswerRequest) -> EvaluateAnswerResponse:
+    question = req.question.strip()
+    user_answer = req.user_answer.strip()
+    if not question or not user_answer:
+        raise HTTPException(status_code=400, detail="Question and answer cannot be empty.")
+
+    with get_conn() as conn:
+        if req.analysis_id is not None:
+            row = conn.execute(
+                "SELECT resume_text, job_description FROM analyses WHERE id = ?",
+                (req.analysis_id,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT resume_text, job_description FROM analyses ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+
+    if row is None:
+        raise HTTPException(status_code=404, detail="No uploaded resume found. Run an analysis first.")
+
+    return evaluate_answer_with_llm(question, user_answer, row["resume_text"], row["job_description"])
 
 
 @app.get("/api/history", response_model=list[HistoryItem])

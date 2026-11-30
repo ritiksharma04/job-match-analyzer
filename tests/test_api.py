@@ -106,3 +106,40 @@ def test_ask_grounded_and_unmatched(client, monkeypatch):
     assert ask_missing.status_code == 200
     assert ask_missing.json()["grounded"] is False
     assert ask_missing.json()["sources_used"] == 0
+
+
+def test_evaluate_answer(client, monkeypatch):
+    monkeypatch.setattr(main, "analyze_with_llm", lambda *_: _mock_result())
+    monkeypatch.setattr(
+        main,
+        "evaluate_answer_with_llm",
+        lambda *_: main.EvaluateAnswerResponse(
+            accuracy_score=88,
+            feedback="Clear explanation; mention validation errors explicitly.",
+            ideal_answer="I define Pydantic models as response schemas and catch ValidationError.",
+        ),
+    )
+
+    analyze_resp = client.post(
+        "/api/analyze",
+        data={"resume_text": "Python FastAPI engineer", "job_description": "Backend role"},
+    )
+    analysis_id = analyze_resp.json()["analysis_id"]
+
+    eval_resp = client.post(
+        "/api/evaluate-answer",
+        json={
+            "question": "How do you use Pydantic in FastAPI?",
+            "user_answer": "I use BaseModel classes for request and response validation.",
+            "analysis_id": analysis_id,
+        },
+    )
+    assert eval_resp.status_code == 200
+    assert eval_resp.json()["accuracy_score"] == 88
+    assert "ideal_answer" in eval_resp.json()
+
+    empty_resp = client.post(
+        "/api/evaluate-answer",
+        json={"question": "Q", "user_answer": "   ", "analysis_id": analysis_id},
+    )
+    assert empty_resp.status_code == 400
