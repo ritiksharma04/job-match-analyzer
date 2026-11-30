@@ -62,11 +62,12 @@ class HistoryItem(BaseModel):
 
 def get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
+    conn.row_factory = sqlite3.Row  # Access columns by name (row["resume_text"]) instead of index.
     return conn
 
 
 def init_db() -> None:
+    # Single table holds both analysis JSON and raw resume_text for follow-up RAG queries.
     with get_conn() as conn:
         conn.execute(
             """
@@ -83,7 +84,7 @@ def init_db() -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    init_db()
+    init_db()  # Ensure table exists before the first request arrives.
     yield
 
 
@@ -94,6 +95,7 @@ def _get_genai_client() -> genai.Client:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key or api_key == "your_gemini_api_key_here":
         raise HTTPException(status_code=500, detail="GEMINI_API_KEY is not configured.")
+    # 30s timeout prevents hung requests when upstream Gemini is under load.
     return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=30_000))
 
 
@@ -113,13 +115,23 @@ def analyze_with_llm(resume_text: str, job_description: str) -> AnalysisResult:
             contents=prompt,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
-                response_schema=AnalysisResult,
+                response_schema=AnalysisResult,  # Force Gemini to match Pydantic schema.
                 temperature=0.2,
             ),
         )
         return AnalysisResult.model_validate_json(response.text)
     except Exception as exc:
+        # 502 signals an upstream Gemini failure rather than a bug in our API.
         raise HTTPException(status_code=502, detail=f"LLM analysis failed: {exc}") from exc
+
+
+def retrieve_semantic_chunks(question: str, chunks: list[str]) -> list[str]:
+    """Embed question and chunks with Gemini to return top semantic matches."""
+    client = _get_genai_client()
+    try:
+        return retrieve_chunks(question, chunks, client=client, top_k=3)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Embedding retrieval failed: {exc}") from exc
 
 
 def answer_with_llm(question: str, chunks: list[str]) -> str:
@@ -240,7 +252,8 @@ def ask(req: AskRequest) -> AskResponse:
     if row is None:
         raise HTTPException(status_code=404, detail="No uploaded resume found. Run an analysis first.")
 
-    chunks = retrieve_chunks(question, chunk_text(row["resume_text"]), top_k=3)
+    chunks = retrieve_semantic_chunks(question, chunk_text(row["resume_text"]))
+    # Skip the LLM call when no chunk meets the similarity threshold.
     if not chunks:
         return AskResponse(
             answer="This information is not available in the uploaded resume.",

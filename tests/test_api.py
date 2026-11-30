@@ -80,6 +80,11 @@ def test_analyze_pdf_and_empty_pdf_error(client, monkeypatch):
 
 def test_ask_grounded_and_unmatched(client, monkeypatch):
     monkeypatch.setattr(main, "analyze_with_llm", lambda *_: _mock_result())
+    monkeypatch.setattr(
+        main,
+        "retrieve_semantic_chunks",
+        lambda q, chunks: [] if "scuba" in q.lower() else chunks[:1],
+    )
     monkeypatch.setattr(main, "answer_with_llm", lambda q, chunks: "3 years of FastAPI experience.")
 
     analyze_resp = client.post(

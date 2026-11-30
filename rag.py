@@ -1,10 +1,6 @@
 import math
-import re
-from collections import Counter
-
+from google.genai import types
 import pymupdf  # PyMuPDF
-
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
 def extract_pdf_text(pdf_bytes: bytes) -> str:
@@ -15,53 +11,61 @@ def extract_pdf_text(pdf_bytes: bytes) -> str:
     except Exception as exc:
         raise ValueError(f"Could not read PDF file: {exc}") from exc
 
+    # Scanned image PDFs have no text layer; fail fast instead of sending blank text to Gemini.
     if not text:
         raise ValueError("No extractable text found in PDF (it may be scanned/image-only).")
     return text
 
 
 def chunk_text(text: str, chunk_size: int = 400, overlap: int = 50) -> list[str]:
-    """Split text into overlapping fixed-size character chunks."""
+    """Split text into overlapping chunks, merging tiny trailing fragments."""
     cleaned = " ".join(text.split())
     if not cleaned:
         return []
     step = max(1, chunk_size - overlap)
-    return [cleaned[i : i + chunk_size] for i in range(0, len(cleaned), step)]
+    chunks = [cleaned[i : i + chunk_size] for i in range(0, len(cleaned), step)]
+    # Tiny trailing chunks (e.g. "89%") skew embedding similarity, so merge into the previous chunk.
+    if len(chunks) > 1 and len(chunks[-1]) < 40:
+        chunks[-2] = f"{chunks[-2]} {chunks.pop()}"
+    return chunks
 
 
-def _tokenize(text: str) -> list[str]:
-    return _TOKEN_RE.findall(text.lower())
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    denom = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b))
+    return sum(x * y for x, y in zip(a, b)) / denom if denom else 0.0
 
 
-def retrieve_chunks(query: str, chunks: list[str], top_k: int = 3) -> list[str]:
-    """Rank chunks against query using pure-Python TF-IDF and return top matches."""
-    query_tokens = _tokenize(query)
-    if not query_tokens or not chunks:
+def retrieve_chunks(
+    query: str,
+    chunks: list[str],
+    client,
+    model: str = "gemini-embedding-001",
+    top_k: int = 3,
+    min_score: float = 0.52,
+) -> list[str]:
+    """Rank chunks by semantic similarity using Gemini embeddings."""
+    if not query.strip() or not chunks:
         return []
 
-    chunk_tokens = [_tokenize(c) for c in chunks]
-    n_docs = len(chunks)
+    # Tag query vs document chunks separately so Gemini aligns questions with answers.
+    q_vec = client.models.embed_content(
+        model=model,
+        contents=query,
+        config=types.EmbedContentConfig(task_type="RETRIEVAL_QUERY"),
+    ).embeddings[0].values
+    d_vecs = [
+        e.values
+        for e in client.models.embed_content(
+            model=model,
+            contents=chunks,
+            config=types.EmbedContentConfig(task_type="RETRIEVAL_DOCUMENT"),
+        ).embeddings
+    ]
 
-    # Document frequency for each query term across chunks.
-    df = {
-        term: sum(1 for tokens in chunk_tokens if term in tokens)
-        for term in set(query_tokens)
-    }
-
-    scored: list[tuple[float, str]] = []
-    for chunk, tokens in zip(chunks, chunk_tokens):
-        if not tokens:
-            continue
-        counts = Counter(tokens)
-        score = 0.0
-        for term in query_tokens:
-            if counts[term] == 0:
-                continue
-            tf = counts[term] / len(tokens)
-            idf = math.log((1 + n_docs) / (1 + df[term])) + 1.0
-            score += tf * idf
-        if score > 0:
-            scored.append((score, chunk))
-
+    scored = [
+        (_cosine_similarity(q_vec, d_vec), chunk)
+        for chunk, d_vec in zip(chunks, d_vecs)
+    ]
+    scored = [(score, chunk) for score, chunk in scored if score >= min_score]
     scored.sort(key=lambda item: item[0], reverse=True)
     return [chunk for _, chunk in scored[:top_k]]
