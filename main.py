@@ -1,0 +1,230 @@
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+import json
+import os
+import sqlite3
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field
+
+from rag import chunk_text, extract_pdf_text, retrieve_chunks
+
+load_dotenv()
+
+DB_PATH = os.getenv("DB_PATH", "app.db")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+
+
+class AnalysisResult(BaseModel):
+    match_score: int = Field(ge=0, le=100)
+    matching_skills: list[str]
+    missing_skills: list[str]
+    interview_questions: list[str] = Field(min_length=3, max_length=3)
+
+
+class AnalyzeResponse(AnalysisResult):
+    analysis_id: int
+    created_at: str
+
+
+class AskRequest(BaseModel):
+    question: str = Field(min_length=1)
+    analysis_id: int | None = None
+
+
+class AskResponse(BaseModel):
+    answer: str
+    grounded: bool
+    sources_used: int
+
+
+class HistoryItem(BaseModel):
+    id: int
+    created_at: str
+    job_description_preview: str
+    result: AnalysisResult
+
+
+def get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS analyses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                resume_text TEXT NOT NULL,
+                job_description TEXT NOT NULL,
+                result_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    yield
+
+
+app = FastAPI(title="Mini Document & Job-Match Analyzer", lifespan=lifespan)
+
+
+def _get_genai_client() -> genai.Client:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key or api_key == "your_gemini_api_key_here":
+        raise HTTPException(status_code=500, detail="GEMINI_API_KEY is not configured.")
+    return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=30_000))
+
+
+def analyze_with_llm(resume_text: str, job_description: str) -> AnalysisResult:
+    """Send resume + job description to Gemini and return validated AnalysisResult."""
+    client = _get_genai_client()
+    prompt = (
+        "Compare the candidate resume against the job description.\n"
+        "Return a realistic match_score (0-100), matching_skills, missing_skills, "
+        "and exactly 3 concrete, role-specific interview_questions.\n\n"
+        f"RESUME:\n{resume_text}\n\n"
+        f"JOB DESCRIPTION:\n{job_description}"
+    )
+    try:
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=AnalysisResult,
+                temperature=0.2,
+            ),
+        )
+        return AnalysisResult.model_validate_json(response.text)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"LLM analysis failed: {exc}") from exc
+
+
+def answer_with_llm(question: str, chunks: list[str]) -> str:
+    """Answer a question strictly from retrieved resume chunks."""
+    client = _get_genai_client()
+    context = "\n\n---\n\n".join(chunks)
+    prompt = (
+        "Answer the question using ONLY the resume excerpts below. "
+        "If the excerpts do not contain the answer, reply exactly with: "
+        "'This information is not available in the uploaded resume.'\n\n"
+        f"EXCERPTS:\n{context}\n\n"
+        f"QUESTION: {question}"
+    )
+    try:
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(temperature=0.1),
+        )
+        return (response.text or "").strip() or "This information is not available in the uploaded resume."
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"LLM Q&A failed: {exc}") from exc
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.post("/api/analyze", response_model=AnalyzeResponse)
+async def analyze(
+    job_description: str = Form(...),
+    resume_text: str | None = Form(None),
+    resume_file: UploadFile | None = File(None),
+) -> AnalyzeResponse:
+    jd = job_description.strip()
+    if not jd:
+        raise HTTPException(status_code=400, detail="Job description cannot be empty.")
+
+    if resume_file is not None and resume_file.filename:
+        pdf_bytes = await resume_file.read()
+        try:
+            final_resume = extract_pdf_text(pdf_bytes)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    elif resume_text and resume_text.strip():
+        final_resume = resume_text.strip()
+    else:
+        raise HTTPException(status_code=400, detail="Provide either a PDF resume or resume text.")
+
+    result = analyze_with_llm(final_resume, jd)
+    created_at = datetime.now(timezone.utc).isoformat()
+
+    with get_conn() as conn:
+        cursor = conn.execute(
+            "INSERT INTO analyses (resume_text, job_description, result_json, created_at) VALUES (?, ?, ?, ?)",
+            (final_resume, jd, result.model_dump_json(), created_at),
+        )
+        analysis_id = cursor.lastrowid
+
+    return AnalyzeResponse(
+        analysis_id=analysis_id,
+        created_at=created_at,
+        **result.model_dump(),
+    )
+
+
+@app.post("/api/ask", response_model=AskResponse)
+def ask(req: AskRequest) -> AskResponse:
+    question = req.question.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="Question cannot be empty.")
+
+    with get_conn() as conn:
+        if req.analysis_id is not None:
+            row = conn.execute(
+                "SELECT resume_text FROM analyses WHERE id = ?",
+                (req.analysis_id,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT resume_text FROM analyses ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+
+    if row is None:
+        raise HTTPException(status_code=404, detail="No uploaded resume found. Run an analysis first.")
+
+    chunks = retrieve_chunks(question, chunk_text(row["resume_text"]), top_k=3)
+    if not chunks:
+        return AskResponse(
+            answer="This information is not available in the uploaded resume.",
+            grounded=False,
+            sources_used=0,
+        )
+
+    answer = answer_with_llm(question, chunks)
+    grounded = "not available in the uploaded resume" not in answer.lower()
+    return AskResponse(answer=answer, grounded=grounded, sources_used=len(chunks))
+
+
+@app.get("/api/history", response_model=list[HistoryItem])
+def history() -> list[HistoryItem]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, job_description, result_json, created_at FROM analyses ORDER BY id DESC LIMIT 10"
+        ).fetchall()
+
+    items: list[HistoryItem] = []
+    for row in rows:
+        jd = row["job_description"].strip().replace("\n", " ")
+        preview = jd[:100] + ("..." if len(jd) > 100 else "")
+        items.append(
+            HistoryItem(
+                id=row["id"],
+                created_at=row["created_at"],
+                job_description_preview=preview,
+                result=AnalysisResult.model_validate(json.loads(row["result_json"])),
+            )
+        )
+    return items
