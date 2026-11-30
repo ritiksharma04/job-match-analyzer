@@ -11,7 +11,7 @@ st.set_page_config(page_title="Job-Match Analyzer", layout="wide")
 st.markdown(
     """
     <style>
-      [data-testid="stToolbar"], [data-testid="stDeployButton"], #MainMenu { display: none !important; }
+      [data-testid="stDeployButton"], [data-testid="stAppDeployButton"], #MainMenu { display: none !important; }
       .block-container { padding-top: 2rem; max-width: 1100px; }
       .ln-card {
         background: #0f1011;
